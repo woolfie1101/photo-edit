@@ -4,6 +4,8 @@
 
 // 영상일 때 매 장면마다 바뀌는 값 (필름 입자·먼지·지직거림이 움직이게)
 let FX_SEED = 0;
+// 영상의 현재 시각(초). 사진이면 null
+let FX_TIME = null;
 
 /* ================= 공통 도구 ================= */
 function rng(seed) {
@@ -16,6 +18,7 @@ function rng(seed) {
   };
 }
 const clamp = (v) => (v < 0 ? 0 : v > 255 ? 255 : v);
+const clampTo = (v, a, b) => Math.min(b, Math.max(a, v));
 const clamp01 = (v) => (v < 0 ? 0 : v > 1 ? 1 : v);
 const mix = (a, b, t) => a + (b - a) * t;
 const smooth = (e0, e1, x) => { const t = clamp01((x - e0) / (e1 - e0)); return t * t * (3 - 2 * t); };
@@ -994,6 +997,170 @@ function fxVHS(src, p) {
   return c;
 }
 
+// 캠코더: 2000년대 테이프 캠코더(Hi8 홈비디오). 화면을 약 400×300까지 낮춘 뒤 색 번짐·입자·글자를 입힌다.
+const CAM_FONT = '"SajingwanCam", "Nanum Gothic", "Apple SD Gothic Neo", sans-serif';
+// 밝기 곡선: 검은색은 살짝 뜨고 밝은 곳은 환하게 (자연 3차 스플라인)
+const CAM_CURVE = (() => {
+  const X = [0, 0.25, 0.5, 0.8, 1], Y = [0.045, 0.26, 0.55, 0.88, 0.97], n = X.length;
+  const m = new Array(n).fill(0), c = new Array(n).fill(0), z = new Array(n).fill(0);
+  for (let i = 1; i < n - 1; i++) {
+    const h0 = X[i] - X[i - 1], h1 = X[i + 1] - X[i];
+    const l = 2 * (h0 + h1) - h0 * c[i - 1];
+    c[i] = h1 / l;
+    z[i] = (6 * ((Y[i + 1] - Y[i]) / h1 - (Y[i] - Y[i - 1]) / h0) - h0 * z[i - 1]) / l;
+  }
+  for (let i = n - 2; i > 0; i--) m[i] = z[i] - c[i] * m[i + 1];
+  return Float32Array.from({ length: 256 }, (_, v) => {
+    const x = v / 255;
+    let i = 0;
+    while (i < n - 2 && x > X[i + 1]) i++;
+    const h = X[i + 1] - X[i], a = (X[i + 1] - x) / h, b = (x - X[i]) / h;
+    return clamp(255 * (a * Y[i] + b * Y[i + 1] + ((a * a * a - a) * m[i] + (b * b * b - b) * m[i + 1]) * h * h / 6));
+  });
+})();
+
+function gauss(arr, w, h, sigma, vertical) {
+  if (sigma < 0.15) return arr;
+  const r = Math.ceil(sigma * 2.5), k = [];
+  let sum = 0;
+  for (let i = -r; i <= r; i++) { const v = Math.exp(-i * i / (2 * sigma * sigma)); k.push(v); sum += v; }
+  const out = new Float32Array(arr.length), step = vertical ? w : 1, last = vertical ? h - 1 : w - 1;
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const pos = vertical ? y : x, base = y * w + x;
+    let v = 0;
+    for (let i = -r; i <= r; i++) v += k[i + r] * arr[base + (Math.min(last, Math.max(0, pos + i)) - pos) * step];
+    out[base] = v / sum;
+  }
+  return out;
+}
+
+// "오후 1:12" 같은 글씨의 시각을 영상이 흐른 만큼 넘긴다
+function camClock(text, sec) {
+  const add = Math.floor(sec / 60);
+  if (!add) return text;
+  const swap = { 오전: "오후", 오후: "오전", AM: "PM", PM: "AM" };
+  const t = text.match(/(\d{1,2}):(\d{2})/);
+  if (!t) return text;
+  const has12 = /오전|오후|AM|PM/.test(text);
+  let hh = +t[1], mm = +t[2], flip = false;
+  for (let i = 0; i < add; i++) {
+    if (++mm < 60) continue;
+    mm = 0; hh++;
+    if (has12) { if (hh === 12) flip = !flip; if (hh > 12) hh = 1; } else hh %= 24;
+  }
+  const out = text.replace(t[0], `${hh}:${String(mm).padStart(2, "0")}`);
+  return flip ? out.replace(/오전|오후|AM|PM/, (x) => swap[x]) : out;
+}
+
+function camText(ctx, W, H, p, sec) {
+  const s = Math.min(W / 640, H / 480), px = 33 * s;
+  const right = W - 76 * s, up = (v) => v * 480 * s, down = (v) => H - (1 - v) * 480 * s;
+  ctx.save();
+  ctx.font = `800 ${px}px ${CAM_FONT}`;
+  ctx.textAlign = "right"; ctx.textBaseline = "alphabetic"; ctx.lineJoin = "round";
+  ctx.lineWidth = 4.5 * s; ctx.strokeStyle = "#101010"; ctx.fillStyle = "#f2f4ea";
+  const line = (t, y) => { ctx.strokeText(t, right, y); ctx.fillText(t, right, y); };
+  const tc = Math.floor(sec);
+  line(`${Math.floor(tc / 3600)}:${String(Math.floor(tc / 60) % 60).padStart(2, "0")}:${String(tc % 60).padStart(2, "0")}`, up(0.147) + 0.8 * px);
+  line(camClock(p.clock, sec), down(0.764) + 0.85 * px);
+  line(p.date, down(0.842) + 0.85 * px);
+  // 재생 표시
+  const ty = up(0.082), th = 24 * s;
+  ctx.beginPath(); ctx.moveTo(right - 20 * s, ty); ctx.lineTo(right, ty + th / 2); ctx.lineTo(right - 20 * s, ty + th); ctx.closePath();
+  ctx.stroke(); ctx.fill();
+  // 배터리
+  const bx = 68 * s, by = up(0.081), bw = 55 * s, bh = 20 * s, t = 2.6 * s;
+  const cells = [[bx, by, bw, t], [bx, by + bh - t, bw, t], [bx, by, t, bh], [bx + bw - t, by, t, bh], [bx + bw, by + bh / 3, 4 * s, bh / 3]];
+  for (let i = 0; i < 3; i++) cells.push([bx + 5 * s + i * 15.5 * s, by + 5 * s, 13.5 * s, bh - 10 * s]);
+  ctx.lineWidth = 4 * s;
+  for (const c of cells) ctx.strokeRect(...c);
+  for (const c of cells) ctx.fillRect(...c);
+  ctx.restore();
+}
+
+function fxCamcorder(src, p) {
+  const moving = FX_TIME !== null, sec = moving ? FX_TIME : 0;
+  // 1) 화면 비율로 자르기 + 손떨림
+  const ar = p.crop === "tv" ? 4 / 3 : src.width / src.height;
+  let cw = Math.min(src.width, src.height * ar), ch = cw / ar;
+  let x0 = (src.width - cw) / 2, y0 = (src.height - ch) * p.pos;
+  const outW = Math.round(Math.max(960 * Math.sqrt(ar * 0.75), Math.min(cw, 1920)) / 2) * 2;
+  const outH = Math.round(outW / ar / 2) * 2;
+  if (moving && p.shake > 0) {
+    const z = 1 + 0.22 * p.shake, t = sec;
+    const sx = 0.6 * Math.sin(2.1 * t + 0.3) + 0.4 * Math.sin(5.3 * t + 1.7) + 0.25 * Math.sin(11 * t) + 0.15 * Math.sin(17 * t + 0.5);
+    const sy = 0.6 * Math.sin(1.7 * t + 2) + 0.4 * Math.sin(4.1 * t + 0.4) + 0.25 * Math.sin(9 * t + 1) + 0.15 * Math.sin(15 * t + 2.2);
+    const nw = cw / z, nh = ch / z;
+    x0 += (cw - nw) / 2 * (1 + sx / 1.4); y0 += (ch - nh) / 2 * (1 + sy / 1.4);
+    cw = nw; ch = nh;
+  }
+  // 2) 글자를 화면과 함께 '녹화'한 다음 화질을 낮춘다
+  const w = Math.round(400 * Math.sqrt(ar * 0.75)), h = Math.round(w / ar);
+  const mid = makeCanvas(w * 1.6, h * 1.6), mctx = mid.getContext("2d");
+  mctx.imageSmoothingQuality = "high";
+  mctx.drawImage(src, x0, y0, cw, ch, 0, 0, mid.width, mid.height);
+  if (p.osd === "on") camText(mctx, mid.width, mid.height, p, sec);
+  const low = makeCanvas(w, h), lctx = low.getContext("2d", { willReadFrequently: true });
+  lctx.imageSmoothingQuality = "high";
+  lctx.drawImage(mid, 0, 0, w, h);
+  const img = lctx.getImageData(0, 0, w, h), d = img.data, n = w * h;
+  // 3) 색감 → 밝기/색 분리
+  let Y = new Float32Array(n), Cb = new Float32Array(n), Cr = new Float32Array(n);
+  for (let j = 0, i = 0; j < n; j++, i += 4) {
+    const r = CAM_CURVE[d[i]], g = CAM_CURVE[d[i + 1]], b = CAM_CURVE[d[i + 2]];
+    const y = 0.2126 * r + 0.7152 * g + 0.0722 * b, tone = 1 - Math.abs(y - 128) / 128;
+    Y[j] = y;
+    Cb[j] = ((b - y) * 1.08 - 5 * tone) / 1.8556;
+    Cr[j] = ((r - y) * 1.08 + 5 * tone) / 1.5748;
+  }
+  // 4) 밝기는 살짝만 흐리고 색은 가로로 번지게, 윤곽은 도드라지게
+  Y = gauss(gauss(Y, w, h, 1.4 * p.soft), w, h, 0.5 * p.soft, true);
+  const soft = gauss(gauss(Y, w, h, 1), w, h, 0.7, true);
+  for (let j = 0; j < n; j++) Y[j] += 1.1 * (Y[j] - soft[j]);
+  const bleed = (a) => gauss(gauss(a, w, h, 4.4 * p.bleed), w, h, 1.2 * p.bleed, true);
+  Cb = bleed(Cb); Cr = bleed(Cr);
+  const shift = Math.round(2 * p.bleed);
+  // 5) 지나가는 줄: 8초마다 굵은 줄 한 번, 얇은 줄 두 번 (글자 자리는 피함)
+  const bands = [], thins = [];
+  if (moving && p.lines > 0) {
+    const slot = Math.floor(sec / 8), r = rng(500 + slot * 97), t = sec - slot * 8;
+    const start = 1 + r() * 5, len = 0.4 + 1.2 * p.lines * (0.5 + r()), y1 = 0.3 + r() * 0.35, vy = (r() - 0.5) * 0.25;
+    const th = h * (0.03 + 0.03 * r()), dx = 8 + r() * 9;
+    if (t >= start && t <= start + len) bands.push({ y: h * clampTo(y1 + vy * (t - start), 0.29, 0.68), th, dx });
+    for (let k = 0; k < 2; k++) {
+      const s2 = r() * 7.5, l2 = 0.12 + r() * 0.5 * p.lines, yy = Math.round(h * (0.27 + r() * 0.43));
+      if (t >= s2 && t <= s2 + l2) thins.push(yy);
+    }
+  }
+  const rand = rng(700 + FX_SEED * 7919), headH = Math.max(3, Math.round(h * 4 / 300));
+  // 6) 밝은 곳 번짐
+  let glow = new Float32Array(n);
+  for (let j = 0; j < n; j++) glow[j] = clamp01((Y[j] / 255 - 0.72) / 0.28);
+  glow = blur(glow, w, h, 5);
+  const maxD = Math.hypot(w, h) / 2, grain = 16 * p.noise;
+  for (let y = 0; y < h; y++) {
+    const head = y >= h - headH;
+    const band = bands.find((b) => Math.abs(y - b.y) < b.th / 2), thin = thins.includes(y);
+    const off = head ? 6 * Math.sin(FX_SEED * 0.9 + y) : band ? band.dx * Math.sin(y * 0.7 + FX_SEED * 1.3) : 0;
+    for (let x = 0; x < w; x++) {
+      const j = y * w + x, i = j * 4, rnd = rand();
+      let yy = off ? Y[y * w + Math.min(w - 1, Math.max(0, Math.round(x + off)))] : Y[j];
+      let cb = Cb[y * w + Math.min(w - 1, x + shift)], cr = Cr[y * w + Math.max(0, x - shift)];
+      if (head) { yy = yy * 0.7 + rnd * 40; cb = cr = 0; }
+      else if (band) { yy = yy * 0.75 + rnd * 70 + 10; cb = cr = 0; }
+      else if (thin && rnd > 0.45) yy = 190 + rnd * 60;
+      yy += (rnd - 0.5) * grain;
+      const g = glow[j] * p.glow, a = Math.cos(Math.PI / 5 * Math.hypot(x - w / 2, y - h / 2) / maxD), vig = a * a * a * a;
+      const fin = (v) => { v = clamp(v); return (v + (255 - v) * g) * vig; };
+      d[i] = fin(yy + 1.5748 * cr);
+      d[i + 1] = fin(yy - 0.1873 * cb - 0.4681 * cr);
+      d[i + 2] = fin(yy + 1.8556 * cb);
+    }
+  }
+  lctx.putImageData(img, 0, 0);
+  return resizeTo(low, outW, outH);
+}
+
 function fxGlitch(src, p) {
   const s = pixelsOf(copyCanvas(src));
   const { w, h } = s, u = U(src);
@@ -1257,6 +1424,17 @@ const EFFECTS = [
     defaults: { colors: 6, smooth: 0.4, saturation: 1.2 },
   },
   // 디지털
+  {
+    id: "camcorder", cat: "digital", name: "캠코더", run: fxCamcorder, videoSide: 1280,
+    controls: [
+      TXT("date", "날짜 글씨"), TXT("clock", "시간 글씨"), SEL("osd", "화면 글씨", [["on", "있음"], ["off", "없음"]]),
+      SEL("crop", "화면 비율", [["tv", "옛날 TV 4:3"], ["original", "원본 비율"]]), R("pos", "자르는 위치 (위↔아래)", 0, 1),
+      R("soft", "흐릿함", 0, 1), R("bleed", "색 번짐", 0, 1), R("noise", "지직 입자", 0, 1), R("glow", "밝은 곳 번짐", 0, 1),
+      R("shake", "손떨림 (영상)", 0, 1), R("lines", "지나가는 줄 (영상)", 0, 1),
+      SEL("sound", "저장할 때 소리 (영상)", [["cam", "옛날 캠코더 소리"], ["original", "원본 소리"]]),
+    ],
+    defaults: { date: "2004년 5월 5일", clock: "오후 1:12", osd: "on", crop: "tv", pos: 0.25, soft: 0.5, bleed: 0.5, noise: 0.5, glow: 0.5, shake: 0.5, lines: 0.5, sound: "cam" },
+  },
   {
     id: "crt", cat: "digital", name: "옛날 TV", run: fxCRT,
     controls: [R("size", "줄 간격", 2, 8, 0.5), R("lines", "가로줄 진하기", 0, 1), R("mask", "RGB 화소", 0, 1), R("glow", "빛 번짐", 0, 1), R("curve", "볼록한 화면", 0, 1)],

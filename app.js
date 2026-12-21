@@ -204,11 +204,7 @@ function loadVideo(file) {
   v.loop = true;
   v.playsInline = true;
   v.onloadeddata = () => {
-    const s = Math.min(1, VIDEO_SIDE / Math.max(v.videoWidth, v.videoHeight));
     state.frame = document.createElement("canvas");
-    // 영상 코덱은 짝수 크기를 좋아함
-    state.frame.width = Math.round(v.videoWidth * s / 2) * 2;
-    state.frame.height = Math.round(v.videoHeight * s / 2) * 2;
     state.video = v;
     state.preview = state.frame;
     state.full = null;
@@ -233,22 +229,52 @@ function loadVideo(file) {
 function videoLoop(v) {
   if (state.video !== v) return;
   const next = () => (v.requestVideoFrameCallback ? v.requestVideoFrameCallback(() => videoLoop(v)) : requestAnimationFrame(() => videoLoop(v)));
-  const ctx = state.frame.getContext("2d");
-  ctx.drawImage(v, 0, 0, state.frame.width, state.frame.height);
   const fx = currentEffect();
+  // 효과마다 필요한 크기로 장면을 담음 (영상 코덱은 짝수 크기를 좋아함)
+  const s = Math.min(1, (fx.videoSide || VIDEO_SIDE) / Math.max(v.videoWidth, v.videoHeight));
+  const fw = Math.round(v.videoWidth * s / 2) * 2, fh = Math.round(v.videoHeight * s / 2) * 2;
+  if (state.frame.width !== fw || state.frame.height !== fh) { state.frame.width = fw; state.frame.height = fh; }
+  state.frame.getContext("2d").drawImage(v, 0, 0, fw, fh);
   FX_SEED = state.frameNo++;
+  FX_TIME = v.currentTime;
   try {
     state.result = fx.run(state.frame, state.params[fx.id]);
   } catch (err) {
     console.error(err);
   }
   FX_SEED = 0;
+  FX_TIME = null;
   draw();
   if (state.recording) {
     const pct = v.duration ? Math.min(100, Math.round((v.currentTime / v.duration) * 100)) : 0;
     $("download").textContent = `녹화 중 ${pct}%`;
   }
   next();
+}
+
+// 녹화용 소리 연결. cam이면 작은 내장 마이크처럼 좁고 먹먹하게 + 테이프 잡음·전기 웅웅거림
+function connectSound({ ac, src, dest }, cam) {
+  src.disconnect();
+  if (!cam) { src.connect(dest); return () => src.disconnect(); }
+  const filter = (type, freq, gain = 0) => new BiquadFilterNode(ac, { type, frequency: freq, gain });
+  const chain = [
+    new GainNode(ac, { channelCount: 1, channelCountMode: "explicit" }),
+    filter("highpass", 300), filter("highpass", 300), filter("lowpass", 4000), filter("lowpass", 4000), filter("peaking", 450, 3),
+    new DynamicsCompressorNode(ac, { threshold: -28, ratio: 4, attack: 0.008, release: 0.15 }),
+  ];
+  [src, ...chain, dest].reduce((a, b) => a.connect(b));
+  const buf = ac.createBuffer(1, ac.sampleRate * 3, ac.sampleRate), data = buf.getChannelData(0);
+  for (let i = 0; i < data.length; i++) data[i] = Math.random() * 2 - 1;
+  const hiss = new AudioBufferSourceNode(ac, { buffer: buf, loop: true });
+  [hiss, filter("highpass", 250), filter("lowpass", 5000), new GainNode(ac, { gain: 0.01 }), dest].reduce((a, b) => a.connect(b));
+  const sources = [hiss];
+  [[60, 0.003], [120, 0.0018], [180, 0.0009]].forEach(([frequency, gain]) => {
+    const o = new OscillatorNode(ac, { frequency });
+    o.connect(new GainNode(ac, { gain })).connect(dest);
+    sources.push(o);
+  });
+  sources.forEach((s) => s.start());
+  return () => { sources.forEach((s) => s.stop()); src.disconnect(); };
 }
 
 async function recordVideo() {
@@ -267,13 +293,16 @@ async function recordVideo() {
       const ac = new AudioContext();
       const src = ac.createMediaElementSource(v);
       const dest = ac.createMediaStreamDestination();
-      src.connect(dest);
-      state.audio = { ac, dest };
+      state.audio = { ac, src, dest };
     } catch (err) {
       console.warn("소리 연결 실패", err);
     }
   }
-  if (state.audio) await state.audio.ac.resume();
+  let stopSound = () => {};
+  if (state.audio) {
+    await state.audio.ac.resume();
+    stopSound = connectSound(state.audio, state.params[currentEffect().id].sound === "cam");
+  }
 
   v.pause();
   v.loop = false;
@@ -288,6 +317,7 @@ async function recordVideo() {
   const chunks = [];
   rec.ondataavailable = (e) => e.data.size && chunks.push(e.data);
   rec.onstop = () => {
+    stopSound();
     const type = rec.mimeType || "video/webm";
     const blob = new Blob(chunks, { type });
     const a = document.createElement("a");
@@ -339,3 +369,5 @@ cmp.addEventListener("pointerdown", () => showOrig(true));
 buildCats();
 buildEffects();
 buildControls();
+// 캠코더 글꼴은 캔버스에서 쓰기 전에 미리 불러와야 함
+document.fonts.load('800 20px "SajingwanCam"', "오후 1:12").then(render).catch(() => {});

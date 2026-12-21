@@ -1,3 +1,8 @@
+@font-face {
+  font-family: "SajingwanCam"; /* 나눔고딕 ExtraBold, OFL 1.1 (fonts/OFL.txt) */
+  src: url("fonts/NanumGothic-ExtraBold.ttf") format("truetype");
+  font-weight: 800;
+}
 :root {
   --bg: #f4f1ea;
   --panel: #fffdf8;
